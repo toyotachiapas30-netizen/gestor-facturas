@@ -1844,13 +1844,29 @@ async function loadBandeja(force = false, silent = false) {
     }
 
     if (banner) banner.style.display = 'none';
-    // Filtrar Google Payments en cliente de forma inmediata
+    // Filtrar Google Payments en cliente de forma inmediata y respetar cambios optimistas en vuelo
+    const nowTs = Date.now();
+    const pendingOverrides = window.bandejaPendingOverrides || new Map();
     const nuevosFiltrados = (data.correos || []).filter(c => {
+      const msgKey = `MSG_${c.messageId || ''}`.toUpperCase();
+      const msgOverride = pendingOverrides.get(msgKey);
+      if (msgOverride && msgOverride.expiresAt > nowTs && msgOverride.estatus === 'borrado') return false;
+
       const s = `${c.fromName || ''} ${c.fromEmail || ''} ${c.subject || ''}`.toLowerCase();
       if (s.includes('google payments') || s.includes('payments-noreply@google.com')) return false;
       c.facturas = (c.facturas || []).filter(f => {
         const em = `${f.nombreEmisor || ''} ${f.rfcEmisor || ''}`.toUpperCase();
-        return !em.includes('GOOGLE CLOUD') && !em.includes('GCM221031837');
+        if (em.includes('GOOGLE CLOUD') || em.includes('GCM221031837')) return false;
+
+        const uKey = String(f.uuid || '').trim().toUpperCase();
+        const idKey = String(f.idClave || '').trim().toUpperCase();
+        const ov = (uKey && pendingOverrides.get(uKey)) || (idKey && pendingOverrides.get(idKey));
+        if (ov && ov.expiresAt > nowTs) {
+          if (ov.estatus === 'borrado') return false;
+          f.estatus = ov.estatus;
+          f.origenEstatus = 'manual';
+        }
+        return true;
       });
       return c.facturas.length > 0;
     });
@@ -2225,7 +2241,45 @@ async function descargarTodosArchivosCorreo(messageId) {
   }
 }
 
+if (!window.bandejaPendingOverrides) {
+  window.bandejaPendingOverrides = new Map();
+}
+
+function setBandejaPendingOverride(keys, estatus, ttlMs = 15000) {
+  const expiresAt = Date.now() + ttlMs;
+  for (const k of keys) {
+    const clean = String(k || '').trim().toUpperCase();
+    if (clean) window.bandejaPendingOverrides.set(clean, { estatus, expiresAt });
+  }
+}
+
+function clearBandejaPendingOverride(keys) {
+  for (const k of keys) {
+    const clean = String(k || '').trim().toUpperCase();
+    if (clean) window.bandejaPendingOverrides.delete(clean);
+  }
+}
+
 async function cambiarEstatusBandeja(messageId, idClave, uuid, nuevoEstatus) {
+  const keys = [uuid, idClave].filter(Boolean);
+  const previousStates = [];
+
+  // 1. Actualización optimista inmediata en pantalla (0 ms de espera percibida)
+  for (const correo of window.bandejaEmails) {
+    for (const f of (correo.facturas || [])) {
+      if ((uuid && f.uuid === uuid) || (idClave && f.idClave === idClave)) {
+        previousStates.push({ factura: f, estatus: f.estatus, origenEstatus: f.origenEstatus });
+        f.estatus = nuevoEstatus;
+        f.origenEstatus = 'manual';
+      }
+    }
+  }
+  setBandejaPendingOverride(keys, nuevoEstatus, 20000);
+  saveBandejaInstantCache(window.bandejaEmails);
+  bandejaLastSignature = getBandejaSignature(window.bandejaEmails);
+  renderBandeja();
+
+  // 2. Guardar en servidor en segundo plano
   try {
     const res = await fetch('/api/mail/estatus', {
       method: 'PATCH',
@@ -2233,21 +2287,22 @@ async function cambiarEstatusBandeja(messageId, idClave, uuid, nuevoEstatus) {
       body: JSON.stringify({ messageId, idClave, uuid, estatus: nuevoEstatus })
     });
     const data = await res.json();
-    if (!data.ok) return alert('Error al actualizar estatus: ' + (data.error || 'Desconocido'));
-
-    // Actualizar en memoria y re-renderizar instantáneamente
-    for (const correo of window.bandejaEmails) {
-      for (const f of (correo.facturas || [])) {
-        if ((uuid && f.uuid === uuid) || (idClave && f.idClave === idClave)) {
-          f.estatus = nuevoEstatus;
-          f.origenEstatus = 'manual';
-        }
-      }
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Desconocido');
+    }
+    // Mantener una breve protección (5s) contra cualquier polling previo en vuelo
+    setBandejaPendingOverride(keys, nuevoEstatus, 5000);
+  } catch (err) {
+    // Revertir solo si falló realmente en el servidor
+    clearBandejaPendingOverride(keys);
+    for (const prev of previousStates) {
+      prev.factura.estatus = prev.estatus;
+      prev.factura.origenEstatus = prev.origenEstatus;
     }
     saveBandejaInstantCache(window.bandejaEmails);
+    bandejaLastSignature = getBandejaSignature(window.bandejaEmails);
     renderBandeja();
-  } catch (err) {
-    alert('Error de red al cambiar estatus: ' + err.message);
+    alert('Error al actualizar estatus: ' + err.message);
   }
 }
 
@@ -2255,6 +2310,7 @@ async function borrarFacturaBandeja(messageId, idClave, uuid) {
   if (!confirm('¿Deseas borrar permanentemente esta factura de tu Bandeja de Entrada?')) return;
   try {
     // Eliminar al instante de la pantalla y de la caché local
+    setBandejaPendingOverride([uuid, idClave], 'borrado', 20000);
     window.bandejaEmails = window.bandejaEmails.map(c => {
       if (c.messageId !== messageId) return c;
       return {
@@ -2284,6 +2340,7 @@ async function borrarCorreoBandeja(messageId) {
   if (!confirm('¿Deseas borrar permanentemente este correo de tu Bandeja de Entrada?')) return;
   try {
     // Eliminar al instante de la pantalla y de la caché local
+    setBandejaPendingOverride([`MSG_${messageId}`], 'borrado', 20000);
     window.bandejaEmails = window.bandejaEmails.filter(c => c.messageId !== messageId);
     saveBandejaInstantCache(window.bandejaEmails);
     bandejaLastSignature = getBandejaSignature(window.bandejaEmails);

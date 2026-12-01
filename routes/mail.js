@@ -454,24 +454,27 @@ async function loadCloudBandejaEstado() {
   try {
     const url = `${SUPABASE_CP_URL}/rest/v1/taller_citas?folio=eq.${encodeURIComponent(BANDEJA_CLOUD_FOLIO)}&fecha_cita=eq.${BANDEJA_CLOUD_DATE}&select=id,datos_recepcion`;
     const r = await fetch(url, {
-      headers: { apikey: SUPABASE_CP_KEY, Authorization: `Bearer ${SUPABASE_CP_KEY}`, 'Cache-Control': 'no-cache' }
+      headers: { apikey: SUPABASE_CP_KEY, Authorization: `Bearer ${SUPABASE_CP_KEY}`, 'Cache-Control': 'no-cache' },
+      signal: AbortSignal.timeout(3500)
     });
-    if (!r.ok) return { rowId: null, estados: defaultMap };
+    if (!r.ok) return { rowId: null, estados: defaultMap, ok: false };
     const rows = await r.json();
     const row = rows?.[0];
     const stored = row?.datos_recepcion?.estados || {};
     return {
       rowId: row?.id || null,
-      estados: { ...defaultMap, ...stored }
+      estados: { ...defaultMap, ...stored },
+      ok: true
     };
   } catch {
-    return { rowId: null, estados: defaultMap };
+    return { rowId: null, estados: defaultMap, ok: false };
   }
 }
 
 async function saveCloudBandejaEstadoEntry(keysToUpdate = {}, status = 'procesado') {
   try {
-    const { rowId, estados } = await loadCloudBandejaEstado();
+    const { rowId, estados, ok } = await loadCloudBandejaEstado();
+    if (!ok) return false;
     for (const k of Object.keys(keysToUpdate)) {
       const clean = String(k || '').trim().toUpperCase();
       if (clean) estados[clean] = status;
@@ -486,7 +489,7 @@ async function saveCloudBandejaEstadoEntry(keysToUpdate = {}, status = 'procesad
       }
     };
     if (rowId) {
-      await fetch(`${SUPABASE_CP_URL}/rest/v1/taller_citas?id=eq.${rowId}`, {
+      const res = await fetch(`${SUPABASE_CP_URL}/rest/v1/taller_citas?id=eq.${rowId}`, {
         method: 'PATCH',
         headers: {
           apikey: SUPABASE_CP_KEY,
@@ -494,10 +497,12 @@ async function saveCloudBandejaEstadoEntry(keysToUpdate = {}, status = 'procesad
           'Content-Type': 'application/json',
           Prefer: 'return=minimal'
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(3500)
       });
+      return res.ok;
     } else {
-      await fetch(`${SUPABASE_CP_URL}/rest/v1/taller_citas`, {
+      const res = await fetch(`${SUPABASE_CP_URL}/rest/v1/taller_citas`, {
         method: 'POST',
         headers: {
           apikey: SUPABASE_CP_KEY,
@@ -510,11 +515,14 @@ async function saveCloudBandejaEstadoEntry(keysToUpdate = {}, status = 'procesad
           fecha_cita: BANDEJA_CLOUD_DATE,
           cliente: 'CONTROL_PAGOS_BANDEJA_ESTADO',
           ...payload
-        })
+        }),
+        signal: AbortSignal.timeout(3500)
       });
+      return res.ok;
     }
   } catch (e) {
     console.warn('⚠️ Aviso guardando bandeja_estado en Supabase:', e.message);
+    return false;
   }
 }
 
@@ -989,7 +997,6 @@ async function handleUpdateEstatusBandeja(req, res) {
       return res.status(400).json({ ok: false, error: 'Estatus inválido.' });
     }
 
-    await ensureFreshDatabaseFromDrive(true);
     const clave = String(uuid || idClave).trim().toUpperCase();
     const db = getDB();
 
@@ -1004,12 +1011,26 @@ async function handleUpdateEstatusBandeja(req, res) {
     const cloudKeys = { [clave]: true };
     if (uuid) cloudKeys[String(uuid).trim().toUpperCase()] = true;
     if (idClave) cloudKeys[String(idClave).trim().toUpperCase()] = true;
-    await Promise.all([
-      saveCloudBandejaEstadoEntry(cloudKeys, estatus),
-      backupDatabaseToDrive()
-    ]);
 
-    return res.json({ ok: true, idClave: clave, estatus });
+    // Persistencia rápida y definitiva en Supabase (~350ms).
+    // Solo si Supabase no responde, caemos al respaldo completo en Google Drive como contingencia.
+    const cloudSaved = await saveCloudBandejaEstadoEntry(cloudKeys, estatus);
+    if (!cloudSaved) {
+      await ensureFreshDatabaseFromDrive(true);
+      const freshDb = getDB();
+      freshDb.prepare(`
+        INSERT INTO bandeja_estado (id_clave, message_id, uuid, estatus, updated_at)
+        VALUES (?, ?, ?, ?, datetime('now','localtime'))
+        ON CONFLICT(id_clave) DO UPDATE SET
+          estatus = excluded.estatus,
+          updated_at = excluded.updated_at
+      `).run(clave, messageId || '', (uuid || '').toUpperCase(), estatus);
+      await backupDatabaseToDrive();
+    } else if (!process.env.VERCEL) {
+      backupDatabaseToDrive().catch(() => {});
+    }
+
+    return res.json({ ok: true, idClave: clave, estatus, persisted: cloudSaved ? 'supabase' : 'drive' });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }
@@ -1039,6 +1060,7 @@ router.delete('/correo/:messageId', async (req, res) => {
         updated_at = excluded.updated_at
     `);
 
+    const cloudKeys = { [`MSG_${messageId}`.toUpperCase()]: true };
     upsertStmt.run(`MSG_${messageId}`.toUpperCase(), messageId, '');
 
     // También marcar como borradas todas las facturas asociadas a este correo en caché
@@ -1050,12 +1072,16 @@ router.delete('/correo/:messageId', async (req, res) => {
           const clave = String(f.uuid || f.idClave || '').trim().toUpperCase();
           if (clave) {
             upsertStmt.run(clave, messageId, String(f.uuid || '').toUpperCase());
+            cloudKeys[clave] = true;
           }
         }
       }
     } catch (e) {}
 
-    backupDatabaseToDrive().catch(e => console.warn('⚠️ Error respaldando borrado de correo:', e.message));
+    const cloudSaved = await saveCloudBandejaEstadoEntry(cloudKeys, 'borrado');
+    if (!cloudSaved) {
+      backupDatabaseToDrive().catch(e => console.warn('⚠️ Error respaldando borrado de correo:', e.message));
+    }
 
     return res.json({ ok: true, messageId });
   } catch (err) {
@@ -1827,6 +1853,11 @@ router.get('/comprobantes', async (req, res) => {
         estadoByClave.set(String(e.id_clave).trim().toUpperCase(), e.estatus);
         if (e.uuid) gastoManualByClave.set(String(e.id_clave).trim().toUpperCase(), e.uuid);
       }
+    }
+    const cloudBandejaComp = await loadCloudBandejaEstado();
+    for (const [k, st] of Object.entries(cloudBandejaComp.estados || {})) {
+      const cleanK = String(k || '').trim().toUpperCase();
+      if (cleanK && st) estadoByClave.set(cleanK, st);
     }
 
     const comprobantesList = [];

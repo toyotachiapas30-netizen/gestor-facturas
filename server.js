@@ -142,6 +142,9 @@ app.use(async (req, res, next) => {
     const isAuthOrStatic =
       req.path === '/login.html' ||
       req.path === '/api/auth/login' ||
+      req.path === '/api/mail/estatus' ||
+      req.path === '/api/mail/estado' ||
+      req.path.startsWith('/api/mail/correo/') ||
       req.path.endsWith('.png') ||
       req.path.endsWith('.jpg') ||
       req.path.endsWith('.css');
