@@ -5,7 +5,7 @@ const path = require('path');
 const xml2js = require('xml2js');
 const router = express.Router();
 const { getAuthorizedClient, getGoogle } = require('./drive');
-const { getDB, getGestorRole, backupDatabaseToDrive, ensureFreshDatabaseFromDrive } = require('./gastos');
+const { getDB, getGestorRole, withFreshGastosWrite, backupDatabaseToDrive, ensureFreshDatabaseFromDrive } = require('./gastos');
 
 // ── Descompresor ZIP en Memoria (Nativo con zlib + Soporte Recursivo ZIP dentro de ZIP) ──
 function extractZipBuffer(zipBuf, depth = 0, parentPath = '') {
@@ -1125,7 +1125,7 @@ function saveTelegramConfig(cfg) {
     VALUES ('telegram_config', ?, datetime('now','localtime'))
     ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor, updated_at = excluded.updated_at
   `).run(JSON.stringify(cfg));
-  backupDatabaseToDrive().catch(e => console.warn('⚠️ Error respaldando telegram_config:', e.message));
+  // No disparar backupDatabaseToDrive() sin refresco desde telegram_config (evita sobrescribir gastos.db)
 }
 
 async function sendTelegramText(botToken, chatId, htmlText, replyMarkup = null) {
@@ -1446,8 +1446,8 @@ router.post('/telegram/toggle', (req, res) => {
   return res.json({ ok: true, configured: Boolean(cfg.botToken && cfg.chatId), enabled: cfg.enabled });
 });
 
-// ── Monitoreo Automático en el Servidor cada 60 segundos (24/7 sin tener la web abierta) ──
-setInterval(async () => {
+// ── Monitoreo Automático en el Servidor cada 60 segundos (deshabilitado en Vercel/Render para evitar conflictos de BD) ──
+if (!process.env.VERCEL && !process.env.RENDER) setInterval(async () => {
   try {
     const cfg = getTelegramConfig();
     if (!cfg.enabled || !cfg.botToken || !cfg.chatId) return;
@@ -2129,20 +2129,25 @@ router.post('/comprobantes/vincular', async (req, res) => {
       webViewLink = driveRes.data.webViewLink;
     }
 
-    // 4. Actualizar gasto a PAGADO y guardar registro en bandeja_estado
-    db.prepare('UPDATE gastos SET comprobante_pago_url = ?, estatus = ? WHERE id = ?').run(webViewLink, 'pagado', gastoId);
+    // 4. Actualizar gasto a PAGADO y guardar registro en bandeja_estado de forma atómica y merge-safe
+    const updatedGasto = await withFreshGastosWrite((freshDb, ctx) => {
+      ctx.touchedId = gastoId;
+      freshDb.prepare("UPDATE gastos SET comprobante_pago_url = ?, estatus = ?, updated_at = datetime('now','localtime') WHERE id = ?").run(webViewLink, 'pagado', gastoId);
+
+      if (idClave) {
+        freshDb.prepare(`
+          INSERT INTO bandeja_estado (id_clave, uuid, message_id, estatus, updated_at)
+          VALUES (?, ?, ?, 'procesado', datetime('now','localtime'))
+          ON CONFLICT(id_clave) DO UPDATE SET uuid = excluded.uuid, estatus = 'procesado', updated_at = datetime('now','localtime')
+        `).run(String(idClave).trim().toUpperCase(), gastoId, messageId);
+      }
+
+      return freshDb.prepare('SELECT id, proveedor, folio, monto, fecha_factura, concepto, estatus, comprobante_pago_url FROM gastos WHERE id = ?').get(gastoId);
+    });
 
     if (idClave) {
-      db.prepare(`
-        INSERT INTO bandeja_estado (id_clave, uuid, message_id, estatus, updated_at)
-        VALUES (?, ?, ?, 'procesado', datetime('now','localtime'))
-        ON CONFLICT(id_clave) DO UPDATE SET uuid = excluded.uuid, estatus = 'procesado', updated_at = datetime('now','localtime')
-      `).run(String(idClave).trim().toUpperCase(), gastoId, messageId);
+      saveCloudBandejaEstadoEntry({ [String(idClave).trim().toUpperCase()]: true }, 'procesado').catch(() => {});
     }
-
-    await backupDatabaseToDrive();
-
-    const updatedGasto = db.prepare('SELECT id, proveedor, folio, monto, fecha_factura, concepto, estatus, comprobante_pago_url FROM gastos WHERE id = ?').get(gastoId);
 
     return res.json({
       ok: true,

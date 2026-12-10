@@ -105,16 +105,16 @@ router.get('/callback', async (req, res) => {
     }
     fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens));
 
-    // Guardar copia de seguridad en SQLite + Google Drive para persistencia automática en Render
+    // Guardar copia de seguridad en SQLite + Google Drive de forma segura (sin pisar gastos)
     try {
-      const { getDB, backupDatabaseToDrive } = require('./gastos');
-      const db = getDB();
-      db.prepare(`
-        INSERT INTO bandeja_config (clave, valor, updated_at)
-        VALUES ('google_tokens', ?, datetime('now','localtime'))
-        ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor, updated_at = excluded.updated_at
-      `).run(JSON.stringify(tokens));
-      await backupDatabaseToDrive();
+      const { withFreshGastosWrite } = require('./gastos');
+      await withFreshGastosWrite((db) => {
+        db.prepare(`
+          INSERT INTO bandeja_config (clave, valor, updated_at)
+          VALUES ('google_tokens', ?, datetime('now','localtime'))
+          ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor, updated_at = excluded.updated_at
+        `).run(JSON.stringify(tokens));
+      });
       console.log('✅ Google tokens respaldados en SQLite y Google Drive.');
     } catch (sqlErr) {
       console.error('⚠️ Error al respaldar tokens en SQLite:', sqlErr.message);

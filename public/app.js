@@ -393,8 +393,8 @@ async function subirDrive() {
     const pdfArchivo = data.archivos ? data.archivos.find(a => a.tipo === 'PDF') : null;
     state.facturaUrl = pdfArchivo ? pdfArchivo.link : null;
 
-    // Auto-registrar inmediatamente el gasto al subir los archivos a Drive
-    await autoRegistrarGasto(null, null, null, state.facturaUrl);
+    // Auto-registrar inmediatamente el gasto al subir los archivos a Drive (sin sobrescribir concepto editado si ya existía)
+    await autoRegistrarGasto(null, null, null, state.facturaUrl, { isAutoXml: true });
   } catch(err) {
     showErr('err-step2','Error: '+err.message);
   } finally {
@@ -578,9 +578,9 @@ async function llenarSheet() {
       </div>
     `;
 
-    // Auto-register as expense
+    // Auto-register as expense (con concepto y categoría definidos por el usuario)
     const categoria = document.getElementById('inp-categoria').value || 'OTROS';
-    await autoRegistrarGasto(concepto, categoria, data.sheetUrl, state.facturaUrl);
+    await autoRegistrarGasto(concepto, categoria, data.sheetUrl, state.facturaUrl, { isAutoXml: false });
 
     document.getElementById('final-success').style.display='flex';
     document.getElementById('btn-sheets-fill').style.display='none';
@@ -592,7 +592,7 @@ async function llenarSheet() {
 }
 
 // Auto-register expense at the end of the flow
-async function autoRegistrarGasto(concepto, categoria, sheetUrl, facturaUrl) {
+async function autoRegistrarGasto(concepto, categoria, sheetUrl, facturaUrl, opts = {}) {
   if (!state.cfdi) return;
   const c = state.cfdi;
   const fechaFactura = c.fecha ? c.fecha.substring(0, 10) : '';
@@ -616,7 +616,8 @@ async function autoRegistrarGasto(concepto, categoria, sheetUrl, facturaUrl) {
         categoria: categoria || 'OTROS',
         sheet_url: sheetUrl || '',
         factura_url: facturaUrl || state.facturaUrl || '',
-        sucursal: sucursalName
+        sucursal: sucursalName,
+        isAutoXml: Boolean(opts.isAutoXml)
       })
     });
     // Si esta factura provino de la Bandeja de Entrada, actualizar su estado en memoria

@@ -79,6 +79,7 @@ function getDB() {
   try { _db.exec(`ALTER TABLE gastos ADD COLUMN comprobante_pago_url TEXT`); } catch (err) {}
   try { _db.exec(`ALTER TABLE gastos ADD COLUMN sucursal TEXT`); } catch (err) {}
   try { _db.exec(`ALTER TABLE gastos ADD COLUMN factura_url TEXT`); } catch (err) {}
+  try { _db.exec(`ALTER TABLE gastos ADD COLUMN updated_at TEXT`); } catch (err) {}
 
   // Tablas para Bandeja de Entrada (Gmail) y Configuración Persistente
   _db.exec(`
@@ -133,8 +134,9 @@ router.get('/categorias', (req, res) => {
 });
 
 // ── GET /api/gastos/proveedores ───────────────────────────
-router.get('/proveedores', (req, res) => {
+router.get('/proveedores', async (req, res) => {
   try {
+    await ensureFreshDatabaseFromDrive(false);
     const db = getDB();
     const rows = db.prepare("SELECT DISTINCT proveedor FROM gastos WHERE id != '00000000-0000-0000-0000-000000000000' ORDER BY proveedor ASC").all();
     res.json({ ok: true, proveedores: rows.map(r => r.proveedor) });
@@ -144,8 +146,9 @@ router.get('/proveedores', (req, res) => {
 });
 
 // ── GET /api/gastos/check/:uuid ───────────────────────────
-router.get('/check/:uuid', (req, res) => {
+router.get('/check/:uuid', async (req, res) => {
   try {
+    await ensureFreshDatabaseFromDrive(false);
     const db = getDB();
     const row = db.prepare('SELECT id FROM gastos WHERE uuid = ?').get(req.params.uuid);
     res.json({ ok: true, exists: !!row });
@@ -231,7 +234,7 @@ router.get('/meses', (req, res) => {
 
 // ── POST /api/gastos  →  Create expense ────────────────────
 router.post('/', async (req, res) => {
-  const { uuid, proveedor, folio, fechaFactura, monto, concepto, fechaSolicitud, estatus, categoria, sheet_url, factura_url, facturaUrl, sucursal } = req.body;
+  const { uuid, proveedor, folio, fechaFactura, monto, concepto, fechaSolicitud, estatus, categoria, sheet_url, factura_url, facturaUrl, sucursal, isAutoXml } = req.body;
   if (!proveedor || !folio) return res.status(400).json({ ok: false, error: 'Proveedor y folio son requeridos.' });
 
   const role = getGestorRole(req);
@@ -244,50 +247,60 @@ router.post('/', async (req, res) => {
 
   const finalFacturaUrl = factura_url || facturaUrl || '';
   const mes = fechaFactura ? fechaFactura.substring(0, 7) : new Date().toISOString().substring(0, 7);
-  const db = getDB();
 
   try {
-    if (uuid && uuid.trim() !== '') {
-      const existing = db.prepare('SELECT * FROM gastos WHERE uuid = ?').get(uuid.trim());
-      if (existing) {
-        db.prepare(`
-          UPDATE gastos SET
-            proveedor = ?, folio = ?, fecha_factura = ?, monto = ?,
-            concepto = CASE WHEN ? != '' THEN ? ELSE concepto END,
-            categoria = CASE WHEN ? != '' THEN ? ELSE categoria END,
-            sheet_url = CASE WHEN ? != '' THEN ? ELSE sheet_url END,
-            factura_url = CASE WHEN ? != '' THEN ? ELSE factura_url END,
-            sucursal = CASE WHEN ? != '' THEN ? ELSE sucursal END
-          WHERE id = ?
-        `).run(
-          proveedor, folio, fechaFactura, monto,
-          concepto || '', concepto || '',
-          categoria || '', categoria || '',
-          sheet_url || '', sheet_url || '',
-          finalFacturaUrl || '', finalFacturaUrl || '',
-          finalSucursal || '', finalSucursal || '',
-          existing.id
-        );
-        
-        await backupDatabaseToDrive(); // Respaldo inmediato a Google Drive
-        const row = db.prepare('SELECT * FROM gastos WHERE id = ?').get(existing.id);
-        return res.json({ ok: true, gasto: row });
-      }
-    }
+    const row = await withFreshGastosWrite((db, ctx) => {
+      if (uuid && uuid.trim() !== '') {
+        const existing = db.prepare('SELECT * FROM gastos WHERE UPPER(TRIM(uuid)) = UPPER(TRIM(?))').get(uuid.trim());
+        if (existing) {
+          ctx.touchedId = existing.id;
+          // Proteger concepto y categoría editados por el usuario cuando llega un auto-registro de Paso 3 (XML crudo)
+          const hasExistingConcepto = existing.concepto && String(existing.concepto).trim() !== '';
+          const nextConcepto = (isAutoXml && hasExistingConcepto)
+            ? existing.concepto
+            : ((concepto && String(concepto).trim() !== '') ? String(concepto).trim() : existing.concepto);
 
-    const id = uuidv4();
-    db.prepare(`
-      INSERT INTO gastos (id, uuid, proveedor, folio, fecha_factura, monto, concepto, fecha_solicitud, estatus, categoria, mes, sheet_url, factura_url, sucursal)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id, uuid || '', proveedor, folio || '', fechaFactura || '', monto || 0,
-      concepto || '', fechaSolicitud || '', estatus || 'en_proceso', categoria || 'OTROS',
-      mes, sheet_url || '', finalFacturaUrl || '', finalSucursal || ''
-    );
-    
-    await backupDatabaseToDrive(); // Respaldo inmediato a Google Drive
-    
-    const row = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
+          const hasCustomCat = existing.categoria && existing.categoria !== 'OTROS';
+          const nextCategoria = (isAutoXml && hasCustomCat)
+            ? existing.categoria
+            : ((categoria && String(categoria).trim() !== '') ? String(categoria).trim() : existing.categoria);
+
+          db.prepare(`
+            UPDATE gastos SET
+              proveedor = ?, folio = ?, fecha_factura = ?, monto = ?,
+              concepto = ?,
+              categoria = ?,
+              sheet_url = CASE WHEN ? != '' THEN ? ELSE sheet_url END,
+              factura_url = CASE WHEN ? != '' THEN ? ELSE factura_url END,
+              sucursal = CASE WHEN ? != '' THEN ? ELSE sucursal END,
+              updated_at = datetime('now','localtime')
+            WHERE id = ?
+          `).run(
+            proveedor, folio, fechaFactura || existing.fecha_factura, monto !== undefined ? monto : existing.monto,
+            nextConcepto || '',
+            nextCategoria || 'OTROS',
+            sheet_url || '', sheet_url || '',
+            finalFacturaUrl || '', finalFacturaUrl || '',
+            finalSucursal || '', finalSucursal || '',
+            existing.id
+          );
+          return db.prepare('SELECT * FROM gastos WHERE id = ?').get(existing.id);
+        }
+      }
+
+      const id = uuidv4();
+      ctx.touchedId = id;
+      db.prepare(`
+        INSERT INTO gastos (id, uuid, proveedor, folio, fecha_factura, monto, concepto, fecha_solicitud, estatus, categoria, mes, sheet_url, factura_url, sucursal, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'))
+      `).run(
+        id, uuid || '', proveedor, folio || '', fechaFactura || '', monto || 0,
+        concepto || '', fechaSolicitud || '', estatus || 'en_proceso', categoria || 'OTROS',
+        mes, sheet_url || '', finalFacturaUrl || '', finalSucursal || ''
+      );
+      return db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
+    });
+
     res.json({ ok: true, gasto: row });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -298,48 +311,50 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const { id } = req.params;
   const { proveedor, folio, fechaFactura, monto, concepto, fechaSolicitud, estatus, categoria, sheet_url, factura_url, facturaUrl, sucursal } = req.body;
-  const db = getDB();
 
   try {
-    const existing = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
-    if (!existing) return res.status(404).json({ ok: false, error: 'Gasto no encontrado.' });
+    const out = await withFreshGastosWrite((db, ctx) => {
+      const existing = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
+      if (!existing) return { status: 404, error: 'Gasto no encontrado.' };
 
-    // Verificar autorización
-    if (!authorizeGasto(req, existing)) {
-      return res.status(403).json({ ok: false, error: 'No tienes permisos para modificar este gasto.' });
-    }
+      if (!authorizeGasto(req, existing)) {
+        return { status: 403, error: 'No tienes permisos para modificar este gasto.' };
+      }
 
-    const role = getGestorRole(req);
-    let finalSucursal = sucursal;
-    if (role === 'poniente') {
-      finalSucursal = 'Toyota Farrera Poniente';
-    } else if (role === 'oriente') {
-      finalSucursal = 'Toyota Chiapas';
-    }
+      const role = getGestorRole(req);
+      let finalSucursal = sucursal;
+      if (role === 'poniente') {
+        finalSucursal = 'Toyota Farrera Poniente';
+      } else if (role === 'oriente') {
+        finalSucursal = 'Toyota Chiapas';
+      }
 
-    const finalFacturaUrl = factura_url !== undefined ? factura_url : (facturaUrl !== undefined ? facturaUrl : existing.factura_url);
-    const mes = fechaFactura ? fechaFactura.substring(0, 7) : existing.mes;
+      const finalFacturaUrl = factura_url !== undefined ? factura_url : (facturaUrl !== undefined ? facturaUrl : existing.factura_url);
+      const mes = fechaFactura ? fechaFactura.substring(0, 7) : existing.mes;
 
-    db.prepare(`
-      UPDATE gastos SET
-        proveedor = ?, folio = ?, fecha_factura = ?, monto = ?,
-        concepto = ?, fecha_solicitud = ?, estatus = ?, categoria = ?, mes = ?, sheet_url = ?, factura_url = ?, sucursal = ?
-      WHERE id = ?
-    `).run(
-      proveedor || existing.proveedor, folio || existing.folio, fechaFactura || existing.fecha_factura,
-      monto !== undefined ? monto : existing.monto, concepto || existing.concepto,
-      fechaSolicitud || existing.fecha_solicitud, estatus || existing.estatus,
-      categoria || existing.categoria, mes, 
-      sheet_url !== undefined ? sheet_url : existing.sheet_url,
-      finalFacturaUrl !== undefined ? finalFacturaUrl : existing.factura_url,
-      finalSucursal !== undefined ? finalSucursal : existing.sucursal,
-      id
-    );
+      ctx.touchedId = id;
+      db.prepare(`
+        UPDATE gastos SET
+          proveedor = ?, folio = ?, fecha_factura = ?, monto = ?,
+          concepto = ?, fecha_solicitud = ?, estatus = ?, categoria = ?, mes = ?, sheet_url = ?, factura_url = ?, sucursal = ?,
+          updated_at = datetime('now','localtime')
+        WHERE id = ?
+      `).run(
+        proveedor || existing.proveedor, folio || existing.folio, fechaFactura || existing.fecha_factura,
+        monto !== undefined ? monto : existing.monto, concepto !== undefined ? concepto : existing.concepto,
+        fechaSolicitud || existing.fecha_solicitud, estatus || existing.estatus,
+        categoria || existing.categoria, mes, 
+        sheet_url !== undefined ? sheet_url : existing.sheet_url,
+        finalFacturaUrl !== undefined ? finalFacturaUrl : existing.factura_url,
+        finalSucursal !== undefined ? finalSucursal : existing.sucursal,
+        id
+      );
 
-    await backupDatabaseToDrive(); // Respaldo inmediato a Google Drive
+      return { status: 200, gasto: db.prepare('SELECT * FROM gastos WHERE id = ?').get(id) };
+    });
 
-    const row = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
-    res.json({ ok: true, gasto: row });
+    if (out.status !== 200) return res.status(out.status).json({ ok: false, error: out.error });
+    res.json({ ok: true, gasto: out.gasto });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -349,23 +364,23 @@ router.put('/:id', async (req, res) => {
 router.patch('/:id/estatus', async (req, res) => {
   const { id } = req.params;
   const { estatus } = req.body;
-  const db = getDB();
 
   try {
-    const existing = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
-    if (!existing) return res.status(404).json({ ok: false, error: 'Gasto no encontrado.' });
+    const out = await withFreshGastosWrite((db, ctx) => {
+      const existing = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
+      if (!existing) return { status: 404, error: 'Gasto no encontrado.' };
 
-    // Verificar autorización
-    if (!authorizeGasto(req, existing)) {
-      return res.status(403).json({ ok: false, error: 'No tienes permisos para modificar este gasto.' });
-    }
+      if (!authorizeGasto(req, existing)) {
+        return { status: 403, error: 'No tienes permisos para modificar este gasto.' };
+      }
 
-    db.prepare('UPDATE gastos SET estatus = ? WHERE id = ?').run(estatus, id);
-    
-    await backupDatabaseToDrive(); // Respaldo inmediato a Google Drive
-    
-    const row = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
-    res.json({ ok: true, gasto: row });
+      ctx.touchedId = id;
+      db.prepare("UPDATE gastos SET estatus = ?, updated_at = datetime('now','localtime') WHERE id = ?").run(estatus, id);
+      return { status: 200, gasto: db.prepare('SELECT * FROM gastos WHERE id = ?').get(id) };
+    });
+
+    if (out.status !== 200) return res.status(out.status).json({ ok: false, error: out.error });
+    res.json({ ok: true, gasto: out.gasto });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -374,20 +389,21 @@ router.patch('/:id/estatus', async (req, res) => {
 // ── DELETE /api/gastos/:id ────────────────
 router.delete('/:id', async (req, res) => {
   const { id } = req.params;
-  const db = getDB();
   try {
-    const existing = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
-    if (!existing) return res.status(404).json({ ok: false, error: 'Gasto no encontrado.' });
+    const out = await withFreshGastosWrite((db, ctx) => {
+      const existing = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
+      if (!existing) return { status: 404, error: 'Gasto no encontrado.' };
 
-    // Verificar autorización
-    if (!authorizeGasto(req, existing)) {
-      return res.status(403).json({ ok: false, error: 'No tienes permisos para eliminar este gasto.' });
-    }
+      if (!authorizeGasto(req, existing)) {
+        return { status: 403, error: 'No tienes permisos para eliminar este gasto.' };
+      }
 
-    db.prepare('DELETE FROM gastos WHERE id = ?').run(id);
-    
-    await backupDatabaseToDrive(); // Respaldo inmediato a Google Drive
-    
+      ctx.allowDeleteId = id;
+      db.prepare('DELETE FROM gastos WHERE id = ?').run(id);
+      return { status: 200 };
+    });
+
+    if (out.status !== 200) return res.status(out.status).json({ ok: false, error: out.error });
     res.json({ ok: true, mensaje: 'Gasto eliminado.' });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -395,11 +411,12 @@ router.delete('/:id', async (req, res) => {
 });
 
 // ── GET /api/gastos/stats  →  Data for Charts ──────────────
-router.get('/stats', (req, res) => {
+router.get('/stats', async (req, res) => {
   const { desde, hasta, categoria, mes: mesFiltro, anio: anioFiltro, rango, sucursal } = req.query;
-  const db = getDB();
 
   try {
+    await ensureFreshDatabaseFromDrive(false);
+    const db = getDB();
     const proveedor = req.query.proveedor || '';
     let dateFilter = "WHERE id != '00000000-0000-0000-0000-000000000000'";
 
@@ -477,11 +494,11 @@ router.post('/:id/upload-pago', upload.single('file'), async (req, res) => {
   if (!file) return res.status(400).json({ ok: false, error: 'No se recibió archivo.' });
 
   try {
-    const db = getDB();
-    const gasto = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
+    await ensureFreshDatabaseFromDrive(true);
+    const db0 = getDB();
+    const gasto = db0.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
     if (!gasto) return res.status(404).json({ ok: false, error: 'Gasto no encontrado.' });
 
-    // Verificar autorización
     if (!authorizeGasto(req, gasto)) {
       return res.status(403).json({ ok: false, error: 'No tienes permisos para modificar este gasto.' });
     }
@@ -492,8 +509,9 @@ router.post('/:id/upload-pago', upload.single('file'), async (req, res) => {
 
     // Step 1: Find or create the provider subfolder
     const rootFolderId = process.env.GOOGLE_DRIVE_FOLDER_ID;
+    const safeProv = String(gasto.proveedor || 'PROVEEDOR').replace(/'/g, "\\'");
     const searchRes = await drive.files.list({
-      q: `'${rootFolderId}' in parents and name='${gasto.proveedor}' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
+      q: `'${rootFolderId}' in parents and name='${safeProv}' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
       fields: 'files(id)'
     });
     
@@ -517,10 +535,11 @@ router.post('/:id/upload-pago', upload.single('file'), async (req, res) => {
 
     const url = driveRes.data.webViewLink;
 
-    // Step 3: Update DB
-    db.prepare('UPDATE gastos SET comprobante_pago_url = ?, estatus = ? WHERE id = ?').run(url, 'pagado', id);
-    
-    await backupDatabaseToDrive(); // Respaldo inmediato a Google Drive
+    // Step 3: Update DB safely with fresh pull + merge-safe backup
+    await withFreshGastosWrite((db, ctx) => {
+      ctx.touchedId = id;
+      db.prepare("UPDATE gastos SET comprobante_pago_url = ?, estatus = ?, updated_at = datetime('now','localtime') WHERE id = ?").run(url, 'pagado', id);
+    });
 
     res.json({ ok: true, url });
   } catch (err) {
@@ -532,20 +551,22 @@ router.post('/:id/upload-pago', upload.single('file'), async (req, res) => {
 // ── DELETE /api/gastos/:id/pago ────────────────
 router.delete('/:id/pago', async (req, res) => {
   const { id } = req.params;
-  const db = getDB();
   try {
-    const gasto = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
-    if (!gasto) return res.status(404).json({ ok: false, error: 'Gasto no encontrado.' });
+    const out = await withFreshGastosWrite((db, ctx) => {
+      const gasto = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
+      if (!gasto) return { status: 404, error: 'Gasto no encontrado.' };
 
-    // Verificar autorización
-    if (!authorizeGasto(req, gasto)) {
-      return res.status(403).json({ ok: false, error: 'No tienes permisos para modificar este gasto.' });
-    }
+      if (!authorizeGasto(req, gasto)) {
+        return { status: 403, error: 'No tienes permisos para modificar este gasto.' };
+      }
 
-    db.prepare('UPDATE gastos SET comprobante_pago_url = NULL, estatus = ? WHERE id = ?').run('en_proceso', id);
-    
-    await backupDatabaseToDrive(); // Respaldo inmediato a Google Drive
+      ctx.touchedId = id;
+      ctx.allowClearPago = true;
+      db.prepare("UPDATE gastos SET comprobante_pago_url = NULL, estatus = ?, updated_at = datetime('now','localtime') WHERE id = ?").run('en_proceso', id);
+      return { status: 200 };
+    });
 
+    if (out.status !== 200) return res.status(out.status).json({ ok: false, error: out.error });
     res.json({ ok: true, mensaje: 'Comprobante eliminado del registro.' });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -559,11 +580,11 @@ router.post('/:id/upload-factura', upload.single('file'), async (req, res) => {
   if (!file) return res.status(400).json({ ok: false, error: 'No se recibió archivo.' });
 
   try {
-    const db = getDB();
-    const gasto = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
+    await ensureFreshDatabaseFromDrive(true);
+    const db0 = getDB();
+    const gasto = db0.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
     if (!gasto) return res.status(404).json({ ok: false, error: 'Gasto no encontrado.' });
 
-    // Verificar autorización
     if (!authorizeGasto(req, gasto)) {
       return res.status(403).json({ ok: false, error: 'No tienes permisos para modificar este gasto.' });
     }
@@ -574,8 +595,9 @@ router.post('/:id/upload-factura', upload.single('file'), async (req, res) => {
 
     // Buscar o crear carpeta del proveedor
     const rootFolderId = process.env.GOOGLE_DRIVE_FOLDER_ID;
+    const safeProv = String(gasto.proveedor || 'PROVEEDOR').replace(/'/g, "\\'");
     const searchRes = await drive.files.list({
-      q: `'${rootFolderId}' in parents and name='${gasto.proveedor}' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
+      q: `'${rootFolderId}' in parents and name='${safeProv}' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
       fields: 'files(id)'
     });
     
@@ -599,9 +621,11 @@ router.post('/:id/upload-factura', upload.single('file'), async (req, res) => {
 
     const url = driveRes.data.webViewLink;
 
-    // Actualizar BD
-    db.prepare('UPDATE gastos SET factura_url = ? WHERE id = ?').run(url, id);
-    await backupDatabaseToDrive();
+    // Actualizar BD de forma atómica
+    await withFreshGastosWrite((db, ctx) => {
+      ctx.touchedId = id;
+      db.prepare("UPDATE gastos SET factura_url = ?, updated_at = datetime('now','localtime') WHERE id = ?").run(url, id);
+    });
 
     res.json({ ok: true, url });
   } catch (err) {
@@ -613,34 +637,55 @@ router.post('/:id/upload-factura', upload.single('file'), async (req, res) => {
 // ── DELETE /api/gastos/:id/factura ──────────────────
 router.delete('/:id/factura', async (req, res) => {
   const { id } = req.params;
-  const db = getDB();
   try {
-    const gasto = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
-    if (!gasto) return res.status(404).json({ ok: false, error: 'Gasto no encontrado.' });
+    const out = await withFreshGastosWrite((db, ctx) => {
+      const gasto = db.prepare('SELECT * FROM gastos WHERE id = ?').get(id);
+      if (!gasto) return { status: 404, error: 'Gasto no encontrado.' };
 
-    // Verificar autorización
-    if (!authorizeGasto(req, gasto)) {
-      return res.status(403).json({ ok: false, error: 'No tienes permisos para modificar este gasto.' });
-    }
+      if (!authorizeGasto(req, gasto)) {
+        return { status: 403, error: 'No tienes permisos para modificar este gasto.' };
+      }
 
-    db.prepare('UPDATE gastos SET factura_url = NULL WHERE id = ?').run(id);
-    await backupDatabaseToDrive();
+      ctx.touchedId = id;
+      ctx.allowClearFactura = true;
+      db.prepare("UPDATE gastos SET factura_url = NULL, updated_at = datetime('now','localtime') WHERE id = ?").run(id);
+      return { status: 200 };
+    });
 
+    if (out.status !== 200) return res.status(out.status).json({ ok: false, error: out.error });
     res.json({ ok: true, mensaje: 'Factura eliminada del registro.' });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
 });
 
-// ── Sincronización con Google Drive ────────────────────────
+// ── Sincronización con Google Drive (Serializada y Merge-Safe) ────
 let backupTimer = null;
 let isBackingUp = false;
 let pendingBackup = false;
 let activeBackupPromise = null;
 let lastDriveModifiedTime = '';
 let lastDriveCheckAt = 0;
+let writeMutex = Promise.resolve();
+
+function withFreshGastosWrite(mutatorFn) {
+  const task = async () => {
+    await ensureFreshDatabaseFromDrive(true);
+    const db = getDB();
+    const ctx = { touchedId: null, allowDeleteId: null, allowClearPago: false, allowClearFactura: false, skipBackup: false };
+    const result = await mutatorFn(db, ctx);
+    if (!ctx.skipBackup && !(result && result.status && result.status >= 400)) {
+      await backupDatabaseToDrive(ctx);
+    }
+    return result;
+  };
+  const p = writeMutex.then(task, task);
+  writeMutex = p.catch(() => {});
+  return p;
+}
 
 function triggerBackup() {
+  if (process.env.RENDER) return;
   if (backupTimer) clearTimeout(backupTimer);
   backupTimer = setTimeout(() => {
     backupDatabaseToDrive().catch(err => {
@@ -649,7 +694,108 @@ function triggerBackup() {
   }, 1000);
 }
 
-async function runSingleBackupToDrive() {
+// Fusión segura fila-por-fila antes de subir a Drive para que dos contenedores concurrentes jamás se pisen
+async function mergeRemoteDbBeforeUpload(drive, fileId, localDb, opts = {}) {
+  const DATA_DIR = getDataDir();
+  const remoteTemp = path.join(DATA_DIR, `gastos_merge_${Date.now()}.db.tmp`);
+  try {
+    const dest = fs.createWriteStream(remoteTemp);
+    const driveRes = await drive.files.get({ fileId, alt: 'media' }, { responseType: 'stream' });
+    await new Promise((resolve, reject) => {
+      driveRes.data.pipe(dest).on('finish', resolve).on('error', reject);
+    });
+    const stats = fs.statSync(remoteTemp);
+    if (!stats || stats.size === 0) return { merged: false, remoteCount: 0 };
+
+    const Database = require('better-sqlite3');
+    const remoteDb = new Database(remoteTemp, { readonly: true });
+    const remoteRows = remoteDb.prepare("SELECT * FROM gastos").all();
+    let remoteBandeja = [];
+    try { remoteBandeja = remoteDb.prepare("SELECT * FROM bandeja_estado").all(); } catch (_) {}
+    remoteDb.close();
+
+    const localRows = localDb.prepare("SELECT * FROM gastos").all();
+    const localById = new Map(localRows.map(r => [r.id, r]));
+    const localUuids = new Set(localRows.map(r => String(r.uuid || '').trim().toUpperCase()).filter(Boolean));
+
+    const insertGasto = localDb.prepare(`
+      INSERT OR REPLACE INTO gastos
+        (id, uuid, proveedor, folio, fecha_factura, monto, concepto, fecha_solicitud, estatus, categoria, mes, sheet_url, comprobante_pago_url, sucursal, factura_url, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const tx = localDb.transaction(() => {
+      for (const r of remoteRows) {
+        if (r.id === '00000000-0000-0000-0000-000000000000') continue;
+        if (opts.allowDeleteId && r.id === opts.allowDeleteId) continue;
+
+        const local = localById.get(r.id);
+        const rUuid = String(r.uuid || '').trim().toUpperCase();
+        if (!local) {
+          // Si otro contenedor insertó un gasto nuevo que este contenedor no tenía, conservarlo!
+          if (rUuid && localUuids.has(rUuid)) continue;
+          insertGasto.run(
+            r.id, r.uuid || '', r.proveedor, r.folio || '', r.fecha_factura || '', r.monto || 0,
+            r.concepto || '', r.fecha_solicitud || '', r.estatus || 'en_proceso', r.categoria || 'OTROS',
+            r.mes || '', r.sheet_url || '', r.comprobante_pago_url || null, r.sucursal || '', r.factura_url || null,
+            r.created_at || new Date().toISOString(), r.updated_at || null
+          );
+        } else if (opts.touchedId === r.id) {
+          // Esta fila fue editada por ESTA petición; solo preservar enlaces remotos si no se borraron explícitamente
+          const mergedPagoUrl = opts.allowClearPago ? local.comprobante_pago_url : (local.comprobante_pago_url || r.comprobante_pago_url || null);
+          const mergedEstatus = opts.allowClearPago ? local.estatus : ((local.estatus === 'pagado' || (mergedPagoUrl && !opts.allowClearPago)) ? 'pagado' : local.estatus);
+          const mergedFacturaUrl = opts.allowClearFactura ? local.factura_url : (local.factura_url || r.factura_url || null);
+          const mergedSheetUrl = local.sheet_url || r.sheet_url || '';
+          if (mergedPagoUrl !== local.comprobante_pago_url || mergedEstatus !== local.estatus || mergedFacturaUrl !== local.factura_url || mergedSheetUrl !== local.sheet_url) {
+            insertGasto.run(
+              local.id, local.uuid || '', local.proveedor, local.folio || '', local.fecha_factura || '', local.monto || 0,
+              local.concepto || '', local.fecha_solicitud || '', mergedEstatus, local.categoria || 'OTROS',
+              local.mes || '', mergedSheetUrl, mergedPagoUrl, local.sucursal || '', mergedFacturaUrl,
+              local.created_at || r.created_at || '', local.updated_at || new Date().toISOString()
+            );
+          }
+        } else {
+          // Esta fila NO fue modificada por esta petición -> la versión remota en Drive es más reciente; adoptarla!
+          insertGasto.run(
+            r.id, r.uuid || '', r.proveedor, r.folio || '', r.fecha_factura || '', r.monto || 0,
+            r.concepto || '', r.fecha_solicitud || '', r.estatus || 'en_proceso', r.categoria || 'OTROS',
+            r.mes || '', r.sheet_url || '', r.comprobante_pago_url || null, r.sucursal || '', r.factura_url || null,
+            r.created_at || '', r.updated_at || null
+          );
+        }
+      }
+
+      if (remoteBandeja.length > 0) {
+        const insBandeja = localDb.prepare(`
+          INSERT OR IGNORE INTO bandeja_estado (id_clave, message_id, uuid, estatus, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+        `);
+        for (const b of remoteBandeja) {
+          insBandeja.run(b.id_clave, b.message_id || '', b.uuid || '', b.estatus || 'pendiente', b.updated_at || '');
+        }
+      }
+    });
+    tx();
+
+    const remoteRealCount = remoteRows.filter(r => r.id !== '00000000-0000-0000-0000-000000000000').length;
+    console.log(`🔀 Fusión segura completada con copia remota (${remoteRealCount} registros remotos).`);
+    return { merged: true, remoteCount: remoteRealCount };
+  } catch (mergeErr) {
+    console.warn('⚠️ Aviso durante fusión previa con Drive:', mergeErr.message);
+    return { merged: false, remoteCount: 0 };
+  } finally {
+    if (fs.existsSync(remoteTemp)) {
+      try { fs.unlinkSync(remoteTemp); } catch (_) {}
+    }
+  }
+}
+
+async function runSingleBackupToDrive(opts = {}) {
+  if (process.env.RENDER) {
+    console.warn('🛑 [Protección Render] Respaldo desde Render deshabilitado para evitar sobrescribir la BD oficial.');
+    return;
+  }
+
   const DATA_DIR = getDataDir();
   const dbPath = path.join(DATA_DIR, 'gastos.db');
   const backupTempPath = path.join(DATA_DIR, `gastos_backup_${Date.now()}.db`);
@@ -674,22 +820,14 @@ async function runSingleBackupToDrive() {
     }
 
     const db = getDB();
-    const countRow = db.prepare("SELECT count(*) as count FROM gastos").get();
-    const count = countRow ? countRow.count : 0;
+    let countRow = db.prepare("SELECT count(*) as count FROM gastos WHERE id != '00000000-0000-0000-0000-000000000000'").get();
+    let count = countRow ? countRow.count : 0;
 
     if (count === 0) {
       console.warn('⚠️ Alerta de seguridad: La base de datos local tiene 0 registros. Omitiendo respaldo a Drive para proteger la copia remota.');
       return;
     }
 
-    try {
-      const { scheduleMasterSheetSync } = require('../utils/sheets-db');
-      scheduleMasterSheetSync(db);
-    } catch (e) {}
-
-    await db.backup(backupTempPath);
-
-    console.log(`💾 Respaldando base de datos SQLite (${count} registros) en Google Drive...`);
     const drive = getGoogle().drive({ version: 'v3', auth: client });
     const searchRes = await drive.files.list({
       q: "name = 'gestor_facturas_database.db' and trashed = false",
@@ -697,13 +835,31 @@ async function runSingleBackupToDrive() {
       orderBy: 'modifiedTime desc'
     });
 
-    const media = {
-      mimeType: 'application/x-sqlite3',
-      body: fs.createReadStream(backupTempPath)
-    };
-
     if (searchRes.data.files && searchRes.data.files.length > 0) {
       const fileId = searchRes.data.files[0].id;
+      const remoteModTime = searchRes.data.files[0].modifiedTime || '';
+
+      // Si otro contenedor subió una versión más nueva (o si este contenedor nunca había verificado Drive),
+      // fusionar fila-por-fila ANTES de subir para evitar CUALQUIER pérdida de datos!
+      if (remoteModTime && (!lastDriveModifiedTime || remoteModTime !== lastDriveModifiedTime)) {
+        const mergeInfo = await mergeRemoteDbBeforeUpload(drive, fileId, db, opts);
+        countRow = db.prepare("SELECT count(*) as count FROM gastos WHERE id != '00000000-0000-0000-0000-000000000000'").get();
+        count = countRow ? countRow.count : 0;
+        const minAllowed = mergeInfo.remoteCount - (opts.allowDeleteId ? 1 : 0);
+        if (mergeInfo.remoteCount > 0 && count < minAllowed) {
+          console.error(`🛑 Bloqueado respaldo inseguro: local (${count}) < remoto (${mergeInfo.remoteCount}).`);
+          return;
+        }
+      }
+
+      await db.backup(backupTempPath);
+      console.log(`💾 Respaldando base de datos SQLite (${count} registros) en Google Drive...`);
+
+      const media = {
+        mimeType: 'application/x-sqlite3',
+        body: fs.createReadStream(backupTempPath)
+      };
+
       const updRes = await drive.files.update({
         fileId,
         requestBody: { name: 'gestor_facturas_database.db' },
@@ -716,6 +872,12 @@ async function runSingleBackupToDrive() {
       }
       console.log('✅ Respaldo de base de datos actualizado con éxito en Google Drive.');
     } else {
+      await db.backup(backupTempPath);
+      console.log(`💾 Creando respaldo inicial SQLite (${count} registros) en Google Drive...`);
+      const media = {
+        mimeType: 'application/x-sqlite3',
+        body: fs.createReadStream(backupTempPath)
+      };
       const createRes = await drive.files.create({
         requestBody: {
           name: 'gestor_facturas_database.db'
@@ -729,6 +891,11 @@ async function runSingleBackupToDrive() {
       }
       console.log('✅ Respaldo de base de datos creado con éxito en Google Drive.');
     }
+
+    try {
+      const { scheduleMasterSheetSync } = require('../utils/sheets-db');
+      scheduleMasterSheetSync(db);
+    } catch (e) {}
   } catch (err) {
     console.error('❌ Error al respaldar base de datos en Google Drive:', err.message);
   } finally {
@@ -738,17 +905,27 @@ async function runSingleBackupToDrive() {
   }
 }
 
-async function backupDatabaseToDrive() {
+let pendingBackupOpts = {};
+async function backupDatabaseToDrive(opts = {}) {
+  if (process.env.RENDER) return;
   if (isBackingUp) {
     pendingBackup = true;
+    pendingBackupOpts = { ...pendingBackupOpts, ...opts };
     return activeBackupPromise;
   }
   isBackingUp = true;
+  let currentOpts = opts;
   activeBackupPromise = (async () => {
     try {
       do {
         pendingBackup = false;
-        await runSingleBackupToDrive();
+        const runOpts = currentOpts;
+        currentOpts = {};
+        await runSingleBackupToDrive(runOpts);
+        if (pendingBackup) {
+          currentOpts = pendingBackupOpts;
+          pendingBackupOpts = {};
+        }
       } while (pendingBackup);
     } finally {
       isBackingUp = false;
@@ -922,8 +1099,10 @@ router.get('/:id/download-factura', async (req, res) => {
         // Excluir archivos que sean comprobantes de pago
         const match = searchRes.data.files.find(f => !f.name.toUpperCase().startsWith('PAGO_')) || searchRes.data.files[0];
         if (match && match.webViewLink) {
-          db.prepare('UPDATE gastos SET factura_url = ? WHERE id = ?').run(match.webViewLink, id);
-          await backupDatabaseToDrive();
+          await withFreshGastosWrite((freshDb, ctx) => {
+            ctx.touchedId = id;
+            freshDb.prepare("UPDATE gastos SET factura_url = ?, updated_at = datetime('now','localtime') WHERE id = ?").run(match.webViewLink, id);
+          });
           return res.redirect(match.webViewLink);
         }
       }
@@ -939,6 +1118,7 @@ module.exports = {
   router,
   getDB,
   getGestorRole,
+  withFreshGastosWrite,
   restoreDatabaseFromDrive,
   backupDatabaseToDrive,
   ensureFreshDatabaseFromDrive,

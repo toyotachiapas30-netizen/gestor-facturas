@@ -14,6 +14,15 @@ const PORT = process.env.PORT || 3001;
 
 app.use(cors());
 
+// Si por algún motivo sigue corriendo el antiguo servidor en Render, redirigir al portal oficial en Vercel
+// y evitar que Render escriba o modifique respaldos en Google Drive.
+app.use((req, res, next) => {
+  if (process.env.RENDER && req.path !== '/ping' && req.path !== '/debug-servidor') {
+    return res.redirect(302, `https://control.pagos.toyoter.com${req.originalUrl || '/'}`);
+  }
+  next();
+});
+
 // ── Puente Inverso para Buzón Farrera (Puerto 443 estándar para Muse en la nube) ──
 const { getBridgeConfig, saveBridgeConfig, handleBuzonProxy } = require('./utils/buzon-bridge');
 
@@ -265,13 +274,12 @@ function getLocalControlPagosUsers() {
 
 function saveLocalControlPagosUsers(users) {
   try {
-    const { getDB, triggerDriveBackup } = require('./routes/gastos');
+    const { getDB } = require('./routes/gastos');
     const db = getDB();
     const payload = { users: Array.isArray(users) ? users : [], updated_at: new Date().toISOString() };
     db.prepare(
       "INSERT OR REPLACE INTO bandeja_config (clave, valor, updated_at) VALUES (?, ?, datetime('now','localtime'))"
     ).run('control_pagos_users', JSON.stringify(payload));
-    if (typeof triggerDriveBackup === 'function') triggerDriveBackup();
   } catch (e) {}
 }
 
@@ -662,11 +670,9 @@ async function startServer() {
     syncAllToMasterSheet(getDB()).catch(() => {});
   } catch (err) {}
 
-  // 3. Auto-Ping Keep-Alive externo cada 9 minutos para evitar reposo en Render
-  const publicUrl = process.env.RENDER_EXTERNAL_URL || 'https://gestor-facturas-hrwq.onrender.com';
-  setInterval(() => {
-    fetch(`${publicUrl}/ping`).catch(() => {});
-  }, 9 * 60 * 1000);
+  // Nota: Se eliminó el auto-ping a Render y los backups en SIGTERM/SIGINT porque
+  // instancias inactivas (Render o contenedores Vercel reciclados tras 5 min) sobrescribían
+  // gestor_facturas_database.db en Google Drive con copias obsoletas.
 }
 
 if (!process.env.VERCEL) {
@@ -674,19 +680,3 @@ if (!process.env.VERCEL) {
 }
 
 module.exports = app;
-
-// ── Manejadores de Apagado Seguro (Graceful Shutdown) ──────
-async function handleShutdown(signal) {
-  console.log(`\n🛑 Servidor recibiendo señal ${signal}. Guardando respaldo final en Google Drive...`);
-  try {
-    const { backupDatabaseToDrive } = require('./routes/gastos');
-    await backupDatabaseToDrive();
-    console.log('✅ Respaldo final completado.');
-  } catch (e) {
-    console.error('⚠️ Error en respaldo final:', e.message);
-  }
-  process.exit(0);
-}
-
-process.on('SIGTERM', () => handleShutdown('SIGTERM'));
-process.on('SIGINT', () => handleShutdown('SIGINT'));
