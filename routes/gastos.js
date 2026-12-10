@@ -660,6 +660,8 @@ router.delete('/:id/factura', async (req, res) => {
 });
 
 // ── Sincronización con Google Drive (Serializada y Merge-Safe) ────
+const DRIVE_DB_FILENAME = 'gestor_facturas_database_v2.db';
+const ANTIGRAVITY_FOLDER_ID = '1KaGywtG0CnKVKJE5wL8cVSq48U7tvl0F';
 let backupTimer = null;
 let isBackingUp = false;
 let pendingBackup = false;
@@ -830,7 +832,7 @@ async function runSingleBackupToDrive(opts = {}) {
 
     const drive = getGoogle().drive({ version: 'v3', auth: client });
     const searchRes = await drive.files.list({
-      q: "name = 'gestor_facturas_database.db' and trashed = false",
+      q: `name = '${DRIVE_DB_FILENAME}' and trashed = false`,
       fields: 'files(id, modifiedTime)',
       orderBy: 'modifiedTime desc'
     });
@@ -853,7 +855,7 @@ async function runSingleBackupToDrive(opts = {}) {
       }
 
       await db.backup(backupTempPath);
-      console.log(`💾 Respaldando base de datos SQLite (${count} registros) en Google Drive...`);
+      console.log(`💾 Respaldando base de datos SQLite (${count} registros) en Google Drive (${DRIVE_DB_FILENAME})...`);
 
       const media = {
         mimeType: 'application/x-sqlite3',
@@ -862,7 +864,7 @@ async function runSingleBackupToDrive(opts = {}) {
 
       const updRes = await drive.files.update({
         fileId,
-        requestBody: { name: 'gestor_facturas_database.db' },
+        requestBody: { name: DRIVE_DB_FILENAME },
         media,
         fields: 'id, modifiedTime'
       });
@@ -873,14 +875,15 @@ async function runSingleBackupToDrive(opts = {}) {
       console.log('✅ Respaldo de base de datos actualizado con éxito en Google Drive.');
     } else {
       await db.backup(backupTempPath);
-      console.log(`💾 Creando respaldo inicial SQLite (${count} registros) en Google Drive...`);
+      console.log(`💾 Creando respaldo inicial SQLite (${count} registros) en carpeta Antigravity (${DRIVE_DB_FILENAME})...`);
       const media = {
         mimeType: 'application/x-sqlite3',
         body: fs.createReadStream(backupTempPath)
       };
       const createRes = await drive.files.create({
         requestBody: {
-          name: 'gestor_facturas_database.db'
+          name: DRIVE_DB_FILENAME,
+          parents: [ANTIGRAVITY_FOLDER_ID]
         },
         media,
         fields: 'id, modifiedTime'
@@ -889,7 +892,7 @@ async function runSingleBackupToDrive(opts = {}) {
         lastDriveModifiedTime = createRes.data.modifiedTime;
         lastDriveCheckAt = Date.now();
       }
-      console.log('✅ Respaldo de base de datos creado con éxito en Google Drive.');
+      console.log('✅ Respaldo de base de datos creado con éxito en Google Drive (Antigravity).');
     }
 
     try {
@@ -955,12 +958,19 @@ async function restoreDatabaseFromDrive() {
     }
     const drive = getGoogle().drive({ version: 'v3', auth: client });
 
-    console.log('🔍 Buscando respaldo de base de datos en Google Drive...');
-    const res = await drive.files.list({
-      q: "name = 'gestor_facturas_database.db' and trashed = false",
+    console.log(`🔍 Buscando respaldo de base de datos (${DRIVE_DB_FILENAME}) en Google Drive...`);
+    let res = await drive.files.list({
+      q: `name = '${DRIVE_DB_FILENAME}' and trashed = false`,
       fields: 'files(id, modifiedTime)',
       orderBy: 'modifiedTime desc'
     });
+    if (!res.data.files || res.data.files.length === 0) {
+      res = await drive.files.list({
+        q: "name = 'gestor_facturas_database.db' and trashed = false",
+        fields: 'files(id, modifiedTime)',
+        orderBy: 'modifiedTime desc'
+      });
+    }
 
     if (res.data.files && res.data.files.length > 0) {
       const fileId = res.data.files[0].id;
@@ -1038,7 +1048,7 @@ async function ensureFreshDatabaseFromDrive(forceCheck = false) {
     if (!client) return;
     const drive = getGoogle().drive({ version: 'v3', auth: client });
     const res = await drive.files.list({
-      q: "name = 'gestor_facturas_database.db' and trashed = false",
+      q: `name = '${DRIVE_DB_FILENAME}' and trashed = false`,
       fields: 'files(id, modifiedTime)',
       orderBy: 'modifiedTime desc',
       pageSize: 1
